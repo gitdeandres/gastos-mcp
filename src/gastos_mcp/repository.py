@@ -1,18 +1,19 @@
-"""Acceso a la pestaña "Gastos - Supermercado" de Google Sheets.
+"""Acceso a las pestañas "Gastos - Supermercado" y "Gastos - Wallet" de Google Sheets.
 
-Define el contrato `SheetRepository` y dos implementaciones:
+Define un contrato por pestaña (`SheetRepository` y `WalletRepository`), cada uno con dos implementaciones;
+para la primera:
 - `GoogleSheetsRepository`: la real (API de Sheets con ADC, sin archivos de clave).
 - `InMemoryRepository`: en memoria, para tests y para el modo `--fake` del servidor.
 
 Todo lo específico de Google (rangos, tipos de celda, números de serie de fecha)
-queda aquí; el resto del código trabaja con `SheetRow`.
+queda aquí; el resto del código trabaja con `SheetRow` y `WalletRow`.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from enum import IntEnum
 from typing import Any, Protocol
 
@@ -21,7 +22,7 @@ from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from gastos_mcp.models import SheetRow
+from gastos_mcp.models import SheetRow, WalletRow
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +33,21 @@ TAB_NAME = "Gastos - Supermercado"
 HEADER_FIRST_CELL = "No. de factura"
 # Día 0 de los números de serie de fecha de Sheets (30/12/1899).
 SHEETS_EPOCH = date(1899, 12, 30)
+WALLET_TAB_NAME = "Gastos - Wallet"
+WALLET_HEADER_FIRST_CELL = "Fecha"
+SECONDS_PER_DAY = 86400
 
 
-class Column(IntEnum):
+class _SheetColumn(IntEnum):
+    """Base sin miembros de los esquemas de columnas: aporta la letra."""
+
+    @property
+    def letter(self) -> str:
+        """Letra de la columna en la hoja (0 -> "A"). Válido hasta la Z (26 columnas)."""
+        return chr(ord("A") + self.value)
+
+
+class Column(_SheetColumn):
     """Columnas de la pestaña, en el orden en que aparecen en la hoja (A a I).
 
     Única fuente de verdad del esquema: el número de columnas, la letra de la última y el
@@ -53,11 +66,6 @@ class Column(IntEnum):
     UNIT_PRICE = 7
     TOTAL_PRICE = 8
 
-    @property
-    def letter(self) -> str:
-        """Letra de la columna en la hoja (0 -> "A"). Válido hasta la Z (26 columnas)."""
-        return chr(ord("A") + self.value)
-
 
 FIRST_COLUMN = min(Column)
 LAST_COLUMN = max(Column)
@@ -65,12 +73,30 @@ COLUMN_COUNT = len(Column)
 A1_RANGE = f"'{TAB_NAME}'!{FIRST_COLUMN.letter}:{LAST_COLUMN.letter}"
 
 
+class WalletColumn(_SheetColumn):
+    """Columnas de la pestaña de Wallet (A a I); única fuente de verdad de su esquema."""
+
+    DATE = 0
+    TIME = 1
+    ACTOR = 2
+    MERCHANT = 3
+    AMOUNT = 4
+    CARD = 5
+    CLASSIFICATION = 6
+    ORIGINAL_AMOUNT = 7
+    REVIEW = 8
+
+
+WALLET_COLUMN_COUNT = len(WalletColumn)
+WALLET_A1_RANGE = f"'{WALLET_TAB_NAME}'!{min(WalletColumn).letter}:{max(WalletColumn).letter}"
+
+
 class SheetsError(Exception):
     """Fallo al acceder a la hoja, con un mensaje accionable."""
 
 
 class SheetLayoutError(SheetsError):
-    """La hoja no tiene la estructura esperada (A1 distinto de "No. de factura")."""
+    """La pestaña no tiene la estructura esperada (la celda A1 no es la cabecera prevista)."""
 
 
 class SheetRepository(Protocol):
@@ -82,6 +108,18 @@ class SheetRepository(Protocol):
 
     def append_rows(self, rows: Sequence[SheetRow]) -> str:
         """Añade filas al final de la tabla y devuelve el rango escrito."""
+        ...
+
+
+class WalletRepository(Protocol):
+    """Contrato de acceso a la pestaña de Wallet."""
+
+    def read_payments(self) -> list[WalletRow]:
+        """Devuelve todos los pagos (sin la cabecera), con su número de fila."""
+        ...
+
+    def append_payment(self, row: WalletRow) -> None:
+        """Añade un pago al final de la tabla."""
         ...
 
 
@@ -110,7 +148,7 @@ def _text(cell: Any) -> str:
     return str(cell).strip()
 
 
-def _parse_date(cell: Any, row_number: int) -> date | None:
+def _parse_date(cell: Any, row_number: int, log: bool = True) -> date | None:
     """Fecha de una celda: número de serie, o texto DD/MM/YYYY o ISO. None si no se entiende."""
     if _is_number(cell):
         return serial_to_date(cell)
@@ -122,11 +160,12 @@ def _parse_date(cell: Any, row_number: int) -> date | None:
             return datetime.strptime(text, pattern).date()
         except ValueError:
             continue
-    logger.warning("fila %d: fecha no interpretable %r", row_number, cell)
+    if log:
+        logger.warning("fila %d: fecha no interpretable %r", row_number, cell)
     return None
 
 
-def _parse_number(cell: Any, row_number: int) -> float | None:
+def _parse_number(cell: Any, row_number: int, log: bool = True) -> float | None:
     """Número de una celda; tolera texto tipo "7,39 €". None si vacía o no se entiende."""
     if _is_number(cell):
         return float(cell)
@@ -136,7 +175,8 @@ def _parse_number(cell: Any, row_number: int) -> float | None:
     try:
         return float(text)
     except ValueError:
-        logger.warning("fila %d: número no interpretable %r", row_number, cell)
+        if log:
+            logger.warning("fila %d: número no interpretable %r", row_number, cell)
         return None
 
 
@@ -199,13 +239,83 @@ def row_to_cells(row: SheetRow) -> list[Any]:
     return cells
 
 
+# --- Pestaña de Wallet (funciones puras) ---------------------------------------------
+
+
+def time_to_serial(value: time) -> float:
+    """Hora como fracción del día, que es como Sheets guarda una hora real."""
+    return (value.hour * 3600 + value.minute * 60 + value.second) / SECONDS_PER_DAY
+
+
+def _parse_time(cell: Any) -> time | None:
+    """Hora de una celda: fracción del día (redondeada al segundo) o texto HH:MM:SS. None si no se entiende."""
+    if _is_number(cell):
+        # La fracción no es exacta; el tope evita que el redondeo salte al día siguiente.
+        seconds = min(round((cell % 1) * SECONDS_PER_DAY), SECONDS_PER_DAY - 1)
+        return time(seconds // 3600, seconds // 60 % 60, seconds % 60)
+    try:
+        return datetime.strptime(str(cell).strip(), "%H:%M:%S").time()
+    except ValueError:
+        return None
+
+
+def parse_wallet_values(values: list[list[Any]]) -> list[WalletRow]:
+    """Convierte los valores crudos de la pestaña de Wallet (con cabecera) en filas.
+
+    A diferencia de la otra pestaña, no registra en el log las celdas ilegibles: contienen datos de pagos.
+    """
+    header = values[0] if values else []
+    if not header or str(header[WalletColumn.DATE]).strip().casefold() != WALLET_HEADER_FIRST_CELL.casefold():
+        raise SheetLayoutError(
+            f"La celda {WalletColumn.DATE.letter}1 de '{WALLET_TAB_NAME}' debe ser '{WALLET_HEADER_FIRST_CELL}'."
+        )
+    rows: list[WalletRow] = []
+    for row_number, raw in enumerate(values[1:], start=2):
+        cells = list(raw)[:WALLET_COLUMN_COUNT]
+        cells += [""] * (WALLET_COLUMN_COUNT - len(cells))
+        if not any(str(cell).strip() for cell in cells):
+            continue
+        rows.append(
+            WalletRow(
+                row_number=row_number,
+                payment_date=_parse_date(cells[WalletColumn.DATE], row_number, log=False),
+                payment_time=_parse_time(cells[WalletColumn.TIME]),
+                actor=_text(cells[WalletColumn.ACTOR]),
+                merchant=_text(cells[WalletColumn.MERCHANT]),
+                amount=_parse_number(cells[WalletColumn.AMOUNT], row_number, log=False),
+                card=_text(cells[WalletColumn.CARD]),
+                classification=_text(cells[WalletColumn.CLASSIFICATION]),
+                original_amount=_text(cells[WalletColumn.ORIGINAL_AMOUNT]),
+                review=_text(cells[WalletColumn.REVIEW]),
+            )
+        )
+    return rows
+
+
+def wallet_row_to_cells(row: WalletRow) -> list[Any]:
+    """Celdas (una por `WalletColumn`) de un pago nuevo; con `RAW` conservan el tipo que tienen aquí."""
+    if row.payment_date is None or row.payment_time is None:
+        raise ValueError("Un pago nuevo necesita fecha y hora.")
+    cells: list[Any] = [""] * WALLET_COLUMN_COUNT
+    cells[WalletColumn.DATE] = date_to_serial(row.payment_date)
+    cells[WalletColumn.TIME] = time_to_serial(row.payment_time)
+    cells[WalletColumn.ACTOR] = row.actor
+    cells[WalletColumn.MERCHANT] = row.merchant
+    cells[WalletColumn.AMOUNT] = "" if row.amount is None else row.amount
+    cells[WalletColumn.CARD] = row.card
+    cells[WalletColumn.CLASSIFICATION] = row.classification
+    cells[WalletColumn.ORIGINAL_AMOUNT] = row.original_amount
+    cells[WalletColumn.REVIEW] = row.review
+    return cells
+
+
 # --- Implementación real -----------------------------------------------------------
 
 
-def explain_http_error(error: HttpError) -> str:
+def explain_http_error(error: HttpError, tab_name: str = TAB_NAME) -> str:
     """Traduce los errores HTTP más probables de la API de Sheets a una causa concreta."""
     hints = {
-        400: f"Rango inválido: ¿existe la pestaña '{TAB_NAME}' con ese nombre exacto?",
+        400: f"Rango inválido: ¿existe la pestaña '{tab_name}' con ese nombre exacto?",
         403: "Sin permiso: ¿la hoja está compartida como Editor con la cuenta de servicio "
         "y la API de Sheets está habilitada en su proyecto?",
         404: "No se encuentra la hoja: revisa SPREADSHEET_ID.",
@@ -274,12 +384,12 @@ class GoogleSheetsRepository:
         return str(response["updates"]["updatedRange"])
 
     @staticmethod
-    def _execute(request: Any) -> dict[str, Any]:
+    def _execute(request: Any, tab_name: str = TAB_NAME) -> dict[str, Any]:
         """Ejecuta una petición traduciendo los errores de Google a `SheetsError`."""
         try:
             return request.execute()
         except HttpError as error:
-            raise SheetsError(explain_http_error(error)) from error
+            raise SheetsError(explain_http_error(error, tab_name)) from error
         except GoogleAuthError as error:
             raise SheetsError(
                 "Falló la obtención del token. Revisa el rol roles/iam.serviceAccountTokenCreator "
@@ -288,7 +398,66 @@ class GoogleSheetsRepository:
             ) from error
 
 
+class GoogleWalletRepository:
+    """Pestaña de Wallet sobre la API de Sheets.
+
+    Tiene su propio cliente: httplib2 no es thread-safe y el candado de Wallet es distinto del de Gastos.
+    """
+
+    def __init__(self, spreadsheet_id: str, service: Any | None = None) -> None:
+        """`service` solo se inyecta en tests; en producción se crea con ADC."""
+        self._spreadsheet_id = spreadsheet_id
+        self._service = service if service is not None else GoogleSheetsRepository._build_service()
+
+    def read_payments(self) -> list[WalletRow]:
+        """Lee la pestaña con valores reales (fecha y hora como números)."""
+        request = (
+            self._service.spreadsheets()
+            .values()
+            .get(
+                spreadsheetId=self._spreadsheet_id,
+                range=WALLET_A1_RANGE,
+                valueRenderOption="UNFORMATTED_VALUE",
+                dateTimeRenderOption="SERIAL_NUMBER",
+            )
+        )
+        response = GoogleSheetsRepository._execute(request, WALLET_TAB_NAME)
+        return parse_wallet_values(response.get("values", []))
+
+    def append_payment(self, row: WalletRow) -> None:
+        """Añade el pago justo después de la última fila de la tabla."""
+        request = (
+            self._service.spreadsheets()
+            .values()
+            .append(
+                spreadsheetId=self._spreadsheet_id,
+                range=WALLET_A1_RANGE,
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [wallet_row_to_cells(row)]},
+            )
+        )
+        GoogleSheetsRepository._execute(request, WALLET_TAB_NAME)
+
+
 # --- Implementación en memoria (tests y modo --fake) ---------------------------------
+
+
+class InMemoryWalletRepository:
+    """Repositorio de Wallet en memoria, con el mismo contrato que `GoogleWalletRepository`."""
+
+    def __init__(self, rows: Iterable[WalletRow] = ()) -> None:
+        self._rows: list[WalletRow] = []
+        for row in rows:
+            self.append_payment(row)
+
+    def read_payments(self) -> list[WalletRow]:
+        """Devuelve copias, para que quien llama no modifique el estado interno."""
+        return [row.model_copy() for row in self._rows]
+
+    def append_payment(self, row: WalletRow) -> None:
+        """Añade el pago numerado como en la hoja (la fila 1 es la cabecera)."""
+        self._rows.append(row.model_copy(update={"row_number": len(self._rows) + 2}))
 
 
 class InMemoryRepository:
