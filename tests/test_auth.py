@@ -5,6 +5,7 @@ sin leer el cuerpo) y la app real por HTTP (`build_app`), para comprobar que el 
 detrás del middleware y que el token no aparece en los logs.
 """
 
+import json
 import logging
 import secrets
 from collections.abc import Iterator
@@ -13,12 +14,14 @@ import pytest
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 
-from gastos_mcp.auth import AuthConfigError, BearerTokenMiddleware, load_token
+from gastos_mcp.auth import AuthConfigError, BearerTokenMiddleware, load_token, load_wallet_tokens
 from gastos_mcp.repository import InMemoryRepository, demo_rows
 from gastos_mcp.server import build_app
 from gastos_mcp.service import GastosService
 
 TOKEN = secrets.token_urlsafe(32)
+ACTOR_TOKEN = secrets.token_urlsafe(32)
+OTHER_TOKEN = secrets.token_urlsafe(32)
 
 INITIALIZE = {
     "jsonrpc": "2.0",
@@ -138,6 +141,73 @@ async def test_lifespan_passes_through_without_a_token() -> None:
 
     await BearerTokenMiddleware(app, TOKEN)({"type": "lifespan"}, receive, send)
     assert app.calls == 1
+
+
+# --- tokens de actor (API de Wallet) ------------------------------------------------
+
+
+def test_loads_the_actor_tokens() -> None:
+    assert load_wallet_tokens(TOKEN, {"WALLET_TOKENS": json.dumps({"actor-uno": ACTOR_TOKEN}) + "\n"}) == {"actor-uno": ACTOR_TOKEN}
+    assert load_wallet_tokens(TOKEN, {}) == {}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "{}",
+        "[]",
+        f'["{ACTOR_TOKEN}"]',
+        f'{{"a": "{ACTOR_TOKEN}"',
+        json.dumps({"a": "corto"}),
+        json.dumps({"a": 1}),
+        json.dumps({"a": ACTOR_TOKEN[:-1] + " "}),
+        json.dumps({" ": ACTOR_TOKEN}),
+        json.dumps({"a": ACTOR_TOKEN, "b": ACTOR_TOKEN}),
+        json.dumps({"a": TOKEN}),
+        f'{{"a": "{ACTOR_TOKEN}", "a": "{OTHER_TOKEN}"}}',
+        json.dumps({ACTOR_TOKEN: "a"}),
+    ],
+)
+def test_bad_actor_tokens_fail_without_echoing_them(value: str) -> None:
+    with pytest.raises(AuthConfigError) as error:
+        load_wallet_tokens(TOKEN, {"WALLET_TOKENS": value})
+    message = str(error.value)
+    assert ACTOR_TOKEN not in message and OTHER_TOKEN not in message and TOKEN not in message
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "token", "expected"),
+    [
+        ("/api/v1/wallet", ACTOR_TOKEN, (200, "actor-uno")),
+        ("/api/v1/wallet", OTHER_TOKEN, (200, "actor-dos")),
+        ("/api/v1/wallet", TOKEN, (401, None)),
+        ("/mcp", ACTOR_TOKEN, (401, None)),
+        ("/mcp", TOKEN, (200, None)),
+    ],
+)
+async def test_each_route_accepts_only_its_tokens(path: str, token: str, expected: tuple[int, str | None]) -> None:
+    actors: list[str] = []
+    sent: list[Message] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        actors.append(scope.get("wallet_actor"))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    middleware = BearerTokenMiddleware(app, TOKEN, {"actor-uno": ACTOR_TOKEN, "actor-dos": OTHER_TOKEN})
+    headers = [(b"authorization", f"Bearer {token}".encode())]
+    # Un actor que ya viniera en el `scope` no debe llegar a la app.
+    scope: Scope = {"type": "http", "method": "POST", "path": path, "headers": headers, "wallet_actor": "intruso"}
+    await middleware(scope, receive, send)
+    assert (sent[0]["status"], actors[0] if actors else None) == expected
 
 
 # --- app completa por HTTP ----------------------------------------------------------
