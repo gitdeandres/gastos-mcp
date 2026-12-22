@@ -6,10 +6,19 @@ Claude envía y describen lo que el servidor devuelve.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, time
 from typing import Annotated
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    StringConstraints,
+    field_validator,
+)
 
 MAX_ITEMS_PER_RECEIPT = 100
 # Filas que devuelve search_prices si no se indica `limit` (lo usan el servicio y la herramienta).
@@ -128,3 +137,49 @@ class AppendResult(BaseModel):
     updated_range: str
     new_categories: list[str] = Field(description="Categorías que no existían antes de esta escritura.")
     rows: list[SheetRow] = Field(description="Filas escritas, con la categoría final aplicada.")
+
+
+class WalletPayment(BaseModel):
+    """Pago que envía el atajo de iOS. El actor no está aquí: sale del token."""
+
+    timestamp: AwareDatetime
+    merchant: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+    amount: StrictStr | StrictInt | StrictFloat | None = None
+    card: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)] = ""
+    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
+
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def _timestamp_is_text(cls, value: object) -> object:
+        """Solo ISO 8601: Pydantic aceptaría también un número como tiempo Unix."""
+        if not isinstance(value, str) or "-" not in value:
+            raise ValueError("timestamp debe ser una fecha y hora ISO 8601 con desfase")
+        return value
+
+    @field_validator("merchant", "card", "name", mode="before")
+    @classmethod
+    def _null_is_empty(cls, value: object) -> object:
+        """Un null del atajo equivale a un campo vacío."""
+        return "" if value is None else value
+
+
+class WalletRow(BaseModel):
+    """Una fila de la pestaña de pagos de Wallet (columnas A a I)."""
+
+    row_number: int | None = None
+    payment_date: date | None = None
+    payment_time: time | None = None
+    actor: str = ""
+    merchant: str = ""
+    amount: float | None = None
+    card: str = ""
+    classification: str = ""
+    original_amount: str = ""
+    review: str = ""
+
+    @property
+    def moment(self) -> datetime | None:
+        """Fecha y hora juntas; None si falta alguna."""
+        if self.payment_date is None or self.payment_time is None:
+            return None
+        return datetime.combine(self.payment_date, self.payment_time)

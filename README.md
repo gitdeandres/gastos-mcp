@@ -22,6 +22,45 @@ entre comercios, no llevar la contabilidad.
 
 No hay herramientas para editar ni borrar filas.
 
+## API de pagos de Wallet (opcional)
+
+`POST /api/v1/wallet` registra un pago hecho con el teléfono, desde un atajo de iOS, en la pestaña
+`Gastos - Wallet` de la misma hoja. No es una herramienta MCP y solo existe si se define `WALLET_TOKENS`.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/wallet \
+  -H "authorization: Bearer <token del actor>" -H "content-type: application/json" \
+  -d '{"timestamp":"2026-12-21T13:45:10+01:00","merchant":"Comercio Ejemplo","amount":"7,39","card":"Tarjeta Ejemplo"}'
+```
+
+| Campo | Regla |
+|---|---|
+| `timestamp` | Obligatorio, ISO 8601 con desfase. Se guarda la hora local tal cual |
+| `merchant` | Máx. 200 |
+| `amount` | Texto (`7,39`, `1.234,56`) o número |
+| `card`, `name` | Opcionales, máx. 100 y 200. `name` suple a un comercio vacío |
+
+| Respuesta | Cuándo |
+|---|---|
+| `201` | Fila escrita |
+| `200` (`"status": "duplicate"`) | Mismo actor, momento, comercio, importe y tarjeta: no se escribe |
+| `401` sin cuerpo | Token ausente o incorrecto |
+| `413` / `400` / `422` | Cuerpo de más de 4 KB, JSON inválido o datos inválidos (incluido sin comercio ni importe) |
+| `503` | Fallo de Sheets |
+
+Salvo `401`, el cuerpo es `{"ok": ..., "status": ..., "message": ...}`.
+
+La pestaña necesita esta cabecera, con formato de fecha en A, de hora (`hh:mm:ss`) en B y de euro en E:
+
+| A | B | C | D | E | F | G | H | I |
+|---|---|---|---|---|---|---|---|---|
+| Fecha | Hora | Actor | Comercio | Importe | Tarjeta | Clasificación | Importe original | Revisar |
+
+- Lo dudoso se escribe y se marca en **Revisar**: `importe no interpretado`, `importe cero o negativo`,
+  `posible duplicado` (dos pagos iguales en menos de 90 s), `comercio vacío` y `clasificación sugerida`.
+- **Clasificación** se rellena con la última del mismo comercio (ignorando mayúsculas, acentos y espacios). Una
+  sugerencia no sirve de antecedente hasta que se revisa la fila y se borra su aviso.
+
 ## Qué necesitas para usarlo con tu propia hoja
 
 1. Una hoja de Google Sheets con una pestaña llamada exactamente `Gastos - Supermercado` y estas columnas:
@@ -45,6 +84,8 @@ No hay herramientas para editar ni borrar filas.
 - Toda petición exige `authorization: Bearer <token>`. El token es un secreto de 256 bits (`MCP_AUTH_TOKEN`; el
   servidor no arranca si falta, es corto o tiene caracteres inválidos). Se compara en tiempo constante y nunca se registra.
   Sin token responde 401 vacío en cualquier ruta.
+- La API de Wallet usa tokens aparte, uno por actor (`WALLET_TOKENS`, JSON `{"<actor>": "<token>"}`), con las mismas
+  exigencias. Un token de actor no da acceso al MCP, ni el del MCP a la API. El actor sale del token.
 - La escritura usa el modo `RAW` de la API de Sheets: nada se interpreta como fórmula ni como fecha según el idioma de la hoja.
 - Solo se añaden filas. La detección de duplicados y la escritura están serializadas con un candado.
 - Los permisos que importan se configuran en el cliente: las lecturas pueden ir sin aprobación; la escritura debe pedirla.
@@ -56,7 +97,9 @@ src/gastos_mcp/
   models.py      Modelos Pydantic: validan lo que envía el cliente y describen lo que se devuelve
   repository.py  Acceso a Sheets (real y en memoria), esquema de columnas (`Column`) y conversión fila <-> modelo
   service.py     Reglas: duplicados, categorías, búsqueda, candado
-  auth.py        Token por cabecera: carga y validación al arrancar, middleware ASGI que responde 401
+  auth.py        Tokens por cabecera: carga y validación al arrancar, middleware ASGI que responde 401
+  wallet.py      Reglas de los pagos de Wallet: importe, duplicados, clasificación sugerida
+  api.py         `POST /api/v1/wallet`: límite de cuerpo, validación y códigos de respuesta
   server.py      Las 4 herramientas MCP, la app HTTP (`build_app`) y el arranque con uvicorn
 tests/           Servicio, repositorio, esquema, servidor (protocolo MCP), autenticación (HTTP) e integración
 Dockerfile       Imagen para Cloud Run (dos etapas, usuario no root)
@@ -98,7 +141,7 @@ Sin `--header`, el inspector interpreta el 401 como petición de OAuth y falla c
 
 ## Si cambia la estructura de la hoja (insertar o mover una columna)
 
-1. Edita `Column` en `repository.py` (valores 0, 1, 2... sin huecos): de ahí salen el número de columnas, el rango y las letras.
+1. Edita `Column` (o `WalletColumn`, para la pestaña de Wallet) en `repository.py` (valores 0, 1, 2... sin huecos): de ahí salen el número de columnas, el rango y las letras.
 2. Si la columna se lee o se escribe, añade su línea en `parse_sheet_values` y `row_to_cells`.
 3. Actualiza a mano los literales de `tests/test_repository.py` y `tests/test_schema.py` (nombre de la pestaña, rango, celdas
    esperadas): son el contrato con la hoja real y no importan las constantes del código a propósito.

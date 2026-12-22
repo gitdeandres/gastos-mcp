@@ -13,5 +13,5 @@ versión publicada; las anteriores no reciben parches.
 
 ## Qué cubre
 
-El código de este repositorio: la autenticación por token (`src/gastos_mcp/auth.py`), el acceso a Google Sheets y la
-imagen Docker. Quedan fuera tu propio despliegue (proyecto de GCP, secretos, permisos IAM) y los servicios de terceros.
+El código de este repositorio: la autenticación por token (`src/gastos_mcp/auth.py`), la API de pagos de Wallet
+(`src/gastos_mcp/api.py`), el acceso a Google Sheets y la imagen Docker. Quedan fuera tu propio despliegue (proyecto de GCP, secretos, permisos IAM) y los servicios de terceros.

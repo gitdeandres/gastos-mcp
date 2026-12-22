@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Servidor MCP (Python 3.13, `uv`) que registra y consulta precios de supermercado en una pestaña de Google Sheets. Se despliega en Cloud Run y se usa desde Claude como conector remoto. La documentación del proyecto está en español; mantén ese idioma en comentarios, docstrings y mensajes.
+Servidor MCP (Python 3.13, `uv`) que registra y consulta precios de supermercado en una pestaña de Google Sheets y, con una API HTTP aparte, registra pagos de Wallet en otra. Se despliega en Cloud Run y se usa desde Claude como conector remoto. La documentación del proyecto está en español; mantén ese idioma en comentarios, docstrings y mensajes.
 
 ## Comandos
 
@@ -22,19 +22,21 @@ El servidor escucha en `http://127.0.0.1:8000/mcp` (Streamable HTTP sin estado).
 
 Capas en `src/gastos_mcp/`, de abajo arriba:
 
-- `repository.py`: contrato `SheetRepository` con dos implementaciones, `GoogleSheetsRepository` (API de Sheets con ADC, sin claves) e `InMemoryRepository` (tests y `--fake`). Todo lo específico de Google (rangos, números de serie de fecha, modo `RAW`) vive aquí. El enum `Column` es la única fuente de verdad del esquema: de él salen el nº de columnas, el rango A1 y las letras.
+- `repository.py`: contratos `SheetRepository` y `WalletRepository` (uno por pestaña), cada uno con una implementación de Google (API de Sheets con ADC, sin claves) y otra en memoria (tests y `--fake`). Todo lo específico de Google (rangos, números de serie de fecha, modo `RAW`) vive aquí. Los enums `Column` y `WalletColumn` (uno por pestaña) son la única fuente de verdad de cada esquema: de ellos salen el nº de columnas, el rango A1 y las letras.
 - `service.py`: reglas de negocio (duplicados por nº de factura + comercio, categorías, búsqueda) y el candado que serializa detección de duplicados y escritura.
 - `models.py`: modelos Pydantic que validan la entrada del cliente y describen las respuestas.
-- `auth.py`: middleware ASGI de token Bearer (comparación en tiempo constante, 401 vacío en cualquier ruta, valida el token al arrancar).
+- `wallet.py`: `WalletService` (análisis del importe, duplicados, clasificación sugerida) con su propio candado.
+- `api.py`: `POST /api/v1/wallet`; solo se registra si existe `WALLET_TOKENS`.
+- `auth.py`: middleware ASGI de token Bearer (comparación en tiempo constante, 401 vacío en cualquier ruta, valida los tokens al arrancar). La API de Wallet solo acepta tokens de actor y el resto solo el del MCP.
 - `server.py`: las 4 herramientas MCP (`check_receipt`, `append_receipt_items`, `search_prices`, `list_categories`), `build_app` y el arranque con uvicorn.
 
-Invariantes de diseño: solo se añaden filas (no hay editar ni borrar); la escritura usa `RAW` para que nada se interprete como fórmula o fecha; el servidor escribe las columnas A–E, H e I, y F (Pack) y G (Descripción) se rellenan a mano.
+Invariantes de diseño: solo se añaden filas (no hay editar ni borrar); la escritura usa `RAW` para que nada se interprete como fórmula o fecha; en la pestaña de supermercado el servidor escribe las columnas A–E, H e I, y F (Pack) y G (Descripción) se rellenan a mano. El log de la API de Wallet lleva actor, estado y ruta; nunca token, comercio ni importe.
 
 ## Cambiar el esquema de la hoja
 
-1. Edita `Column` en `repository.py` (valores 0, 1, 2… sin huecos).
-2. Si la columna se lee o escribe, añade su línea en `parse_sheet_values` y `row_to_cells`.
-3. Actualiza a mano los literales de `tests/test_repository.py` y `tests/test_schema.py`: son el contrato con la hoja real y a propósito no importan las constantes del código.
+1. Edita `Column` o `WalletColumn` en `repository.py` (valores 0, 1, 2… sin huecos).
+2. Si la columna se lee o escribe, añade su línea en `parse_sheet_values` y `row_to_cells` (Wallet: `parse_wallet_values` y `wallet_row_to_cells`).
+3. Actualiza a mano los literales de `tests/test_repository.py` y `tests/test_schema.py` (Wallet: `tests/test_wallet_repository.py`): son el contrato con la hoja real y a propósito no importan las constantes del código.
 4. Ejecuta unitarios e integración contra la copia de pruebas.
 
 ## Docker / despliegue
@@ -66,13 +68,14 @@ Invariantes de diseño: solo se añaden filas (no hay editar ni borrar); la escr
   y solo contra la hoja de pruebas (`TEST_SPREADSHEET_ID`), nunca contra producción.
 
 ### Invariantes del diseño (no los cambies sin avisar)
-- `Column(IntEnum)` en `repository.py` es la única fuente del esquema de columnas; `COLUMN_COUNT` y
-  `A1_RANGE` se derivan de él. Al añadir una columna, actualiza el enum, no valores sueltos.
+- `Column` y `WalletColumn` (`IntEnum`, en `repository.py`) son la única fuente de cada esquema; el número de
+  columnas y el rango A1 se derivan de ellos. Al añadir una columna, actualiza el enum, no valores sueltos.
 - Los literales de `tests/test_schema.py` y `tests/test_repository.py` (rango, número de columnas, celdas
   esperadas) están escritos a mano a propósito: son el contrato con la hoja real. Cuando el esquema cambie,
   fallarán; actualízalos A MANO, no los sustituyas por constantes importadas.
 - La escritura usa `RAW` + `INSERT_ROWS`; la lectura `UNFORMATTED_VALUE` + `SERIAL_NUMBER`.
-- Las operaciones de `GastosService` se serializan con un `threading.Lock`; no lo quites.
+- Las operaciones de `GastosService` y `WalletService` se serializan cada una con su `threading.Lock`; no los quites.
+  Solo valen con una instancia: en Cloud Run el máximo sigue siendo 1.
 - El MCP solo añade filas: no hay herramientas para editar ni borrar, y no se añaden.
 - Las columnas F (Pack) y G (Descripción) las rellena Andrés a mano; el MCP las deja vacías.
 - Cambiar el esquema de entrada de `append_receipt_items` cambia el contrato con Claude: menciónalo en

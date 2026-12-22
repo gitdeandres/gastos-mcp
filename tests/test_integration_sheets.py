@@ -11,6 +11,9 @@ Verifica contra Sheets lo que los tests unitarios no pueden (D19/D20):
 - la fecha se guarda como fecha real (con un día <= 12, ambiguo según el idioma);
 - un nombre de ítem que parece fórmula se guarda como texto, sin evaluarse;
 - las filas nuevas heredan el formato visual (fecha legible y precio en euros).
+
+La prueba de Wallet necesita además la pestaña "Gastos - Wallet" en la copia, con su cabecera y los
+formatos de columna (fecha en A, hora en B, euro en E) y al menos una fila para que se hereden.
 """
 
 import os
@@ -20,9 +23,10 @@ from typing import Any
 
 import pytest
 
-from gastos_mcp.models import ReceiptItem
-from gastos_mcp.repository import GoogleSheetsRepository, date_to_serial
+from gastos_mcp.models import ReceiptItem, WalletPayment
+from gastos_mcp.repository import GoogleSheetsRepository, GoogleWalletRepository, date_to_serial
 from gastos_mcp.service import DuplicateReceiptError, GastosService
+from gastos_mcp.wallet import WalletService
 
 pytestmark = pytest.mark.integration
 
@@ -83,3 +87,26 @@ def test_written_rows_keep_their_types_and_format(spreadsheet_id: str) -> None:
     assert service.check_receipt(invoice, "__PRUEBA__").exists is True
     with pytest.raises(DuplicateReceiptError):
         service.append_receipt(invoice, receipt_date, "__PRUEBA__", items)
+
+
+def test_wallet_row_keeps_its_types_and_format(spreadsheet_id: str) -> None:
+    repository = GoogleWalletRepository(spreadsheet_id)
+    service = WalletService(repository)
+    # Comercio distinto en cada ejecución, que además parece una fórmula.
+    merchant = f"=__PRUEBA__{int(time.time())}"
+    payment = WalletPayment(timestamp="2026-10-05T13:45:10+02:00", merchant=merchant, amount="7,39")
+
+    assert service.register_payment("__PRUEBA__", payment).duplicate is False
+    stored = next(row for row in repository.read_payments() if row.merchant == merchant)
+    cell_range = f"'Gastos - Wallet'!A{stored.row_number}:I{stored.row_number}"
+    sheets = GoogleSheetsRepository(spreadsheet_id)
+    raw = _get(sheets, spreadsheet_id, cell_range, valueRenderOption="UNFORMATTED_VALUE")[0]
+    shown = _get(sheets, spreadsheet_id, cell_range, valueRenderOption="FORMATTED_VALUE")[0]
+
+    assert raw[0] == date_to_serial(date(2026, 10, 5)) and raw[1] == pytest.approx(49510 / 86400)
+    assert raw[3] == merchant, "un comercio que parece fórmula debe guardarse como texto"
+    assert raw[4] == 7.39
+    assert shown[0] != str(raw[0]), "la fecha debe verse como fecha"
+    assert shown[1] == "13:45:10", "la hora debe verse como hora (formato hh:mm:ss en la columna B)"
+    assert "€" in shown[4]
+    assert service.register_payment("__PRUEBA__", payment).duplicate is True
