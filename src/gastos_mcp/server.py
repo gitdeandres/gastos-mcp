@@ -2,14 +2,14 @@
 
 Transporte Streamable HTTP sin estado en /mcp, protegido con un token
 por cabecera (D12, módulo `auth`). Este módulo solo traduce entre MCP y el servicio:
-la lógica vive en `service.py`.
+la lógica vive en `service.py`. Si hay tokens de actor, monta además la API de Wallet (módulo `api`).
 """
 
 import argparse
 import logging
 import os
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import date
 from typing import Annotated, Any, TypeVar
@@ -21,7 +21,8 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.types import ASGIApp
 
-from gastos_mcp.auth import AuthConfigError, BearerTokenMiddleware, load_token
+from gastos_mcp.api import wallet_endpoint
+from gastos_mcp.auth import WALLET_PATH, AuthConfigError, BearerTokenMiddleware, load_token, load_wallet_tokens
 from gastos_mcp.models import (
     DEFAULT_SEARCH_LIMIT,
     MAX_ITEMS_PER_RECEIPT,
@@ -34,8 +35,16 @@ from gastos_mcp.models import (
     ReceiptItem,
     SearchResult,
 )
-from gastos_mcp.repository import GoogleSheetsRepository, InMemoryRepository, SheetsError, demo_rows
+from gastos_mcp.repository import (
+    GoogleSheetsRepository,
+    GoogleWalletRepository,
+    InMemoryRepository,
+    InMemoryWalletRepository,
+    SheetsError,
+    demo_rows,
+)
 from gastos_mcp.service import DuplicateReceiptError, GastosService
+from gastos_mcp.wallet import WalletService
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -147,20 +156,31 @@ def create_server(service: GastosService) -> MCPServer:
     return mcp
 
 
-def build_app(service: GastosService, token: str, host: str = "127.0.0.1") -> ASGIApp:
+def build_app(
+    service: GastosService,
+    token: str,
+    host: str = "127.0.0.1",
+    wallet: WalletService | None = None,
+    wallet_tokens: Mapping[str, str] | None = None,
+) -> ASGIApp:
     """App ASGI completa: la app Streamable HTTP del SDK envuelta por la autenticación.
 
     `host` solo se pasa al SDK para que active su protección contra DNS rebinding cuando
     se escucha en localhost; en el contenedor (0.0.0.0) la protección es el token.
+    La API de Wallet solo se registra si hay tokens de actor.
     """
-    app = create_server(service).streamable_http_app(
+    mcp = create_server(service)
+    if wallet is not None and wallet_tokens:
+        # Las rutas propias del SDK no llevan autorización: las cubre el middleware, que envuelve toda la app.
+        mcp.custom_route(WALLET_PATH, methods=["POST"])(wallet_endpoint(wallet))
+    app = mcp.streamable_http_app(
         # stateless_http: cada petición es independiente (sirve con min-instances=0 en Cloud Run).
         # json_response: respuestas JSON simples en lugar de flujos SSE.
         stateless_http=True,
         json_response=True,
         host=host,
     )
-    return BearerTokenMiddleware(app, token)
+    return BearerTokenMiddleware(app, token, wallet_tokens if wallet is not None else None)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -176,11 +196,15 @@ def main(argv: list[str] | None = None) -> None:
     # El token se valida antes que nada: sin token el servidor no debe llegar a escuchar.
     try:
         token = load_token()
+        wallet_tokens = load_wallet_tokens(token)
     except AuthConfigError as error:
         sys.exit(str(error))
 
+    wallet: WalletService | None = None
     if args.fake:
         repository: GoogleSheetsRepository | InMemoryRepository = InMemoryRepository(demo_rows())
+        if wallet_tokens:
+            wallet = WalletService(InMemoryWalletRepository())
         logging.getLogger(__name__).warning("Modo --fake: datos de ejemplo en memoria, no se usa Google Sheets.")
     else:
         spreadsheet_id = os.environ.get("SPREADSHEET_ID", "").strip()
@@ -188,10 +212,12 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit("Falta SPREADSHEET_ID (ver .env.example).")
         try:
             repository = GoogleSheetsRepository(spreadsheet_id)
+            if wallet_tokens:
+                wallet = WalletService(GoogleWalletRepository(spreadsheet_id))
         except SheetsError as error:
             sys.exit(str(error))
 
-    app = build_app(GastosService(repository), token, host=args.host)
+    app = build_app(GastosService(repository), token, args.host, wallet, wallet_tokens)
     # Se arranca uvicorn directamente (y no `MCPServer.run`) porque `run` construye su
     # propia app y no permite envolverla con el middleware de autenticación.
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
