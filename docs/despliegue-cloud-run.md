@@ -269,7 +269,71 @@ gcloud run services describe $SERVICE --region=$REGION --format='yaml(status.tra
    gcloud secrets versions destroy <N-1> --secret=$SECRET
    ```
 
-## 7. Diagnóstico
+## 7. API de Wallet: secreto y actores
+
+**Propuesta**: esta sección todavía no se ha ejecutado.
+
+Antes de desplegar, la hoja necesita la pestaña `Gastos - Wallet` (ver el README). El código es nuevo, así que hay que
+construir una imagen (sección 2).
+
+**Secreto** (una sola vez). Es un JSON `{"<actor>": "<token>"}`; los tokens se generan sin pasar por la pantalla.
+Sustituir `ACTOR1 ACTOR2` por los nombres que deban aparecer en la columna Actor:
+
+```bash
+export WALLET_SECRET=gastos-mcp-wallet-tokens
+python3 -c 'import json, secrets, sys; sys.stdout.write(json.dumps({a: secrets.token_urlsafe(32) for a in sys.argv[1:]}))' \
+  ACTOR1 ACTOR2 | gcloud secrets create $WALLET_SECRET --replication-policy=automatic --data-file=-
+gcloud secrets add-iam-policy-binding $WALLET_SECRET \
+  --member="serviceAccount:$SA_EMAIL" --role=roles/secretmanager.secretAccessor
+```
+
+**Despliegue.** Como en la sección 4, añadiendo el secreto a la revisión sin tráfico (el resto se hereda):
+
+```bash
+gcloud run deploy $SERVICE --image="$IMAGE:sha-$SHORT" --region=$REGION \
+  --update-secrets=WALLET_TOKENS=$WALLET_SECRET:1 --no-traffic --tag=prod-check
+```
+
+Pruebas sin escritura por la URL de la etiqueta, además de las del MCP:
+
+```bash
+ACTOR_TOKEN=$(gcloud secrets versions access 1 --secret=$WALLET_SECRET \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["ACTOR1"], end="")')
+W=(-s -o /dev/null -w "%{http_code}\n" -X POST "$CHECK_URL/api/v1/wallet" -H "content-type: application/json")
+curl "${W[@]}" -d '{}'                                                   # 401
+curl "${W[@]}" -H "authorization: Bearer $TOKEN" -d '{}'                 # 401 (token MCP)
+curl "${W[@]}" -H "authorization: Bearer $ACTOR_TOKEN" -d '{}'           # 422, no escribe
+unset ACTOR_TOKEN
+```
+
+Después, migrar el tráfico con `--to-tags` (sección 4, paso 4).
+
+**Copiar el token de un actor** para su atajo, sin mostrarlo (cabecera `authorization`, valor `Bearer <token>`):
+
+```bash
+gcloud secrets versions access <VERSIÓN> --secret=$WALLET_SECRET \
+  | python3 -c 'import json, sys; print("Bearer " + json.load(sys.stdin)["ACTOR1"], end="")' \
+  | xclip -selection clipboard
+```
+
+**Alta o revocación de un actor.** Se crea una versión nueva del secreto a partir de la anterior, conservando los demás
+tokens. Alta:
+
+```bash
+gcloud secrets versions access <VERSIÓN> --secret=$WALLET_SECRET \
+  | python3 -c 'import json, secrets, sys; d = json.load(sys.stdin); d[sys.argv[1]] = secrets.token_urlsafe(32); sys.stdout.write(json.dumps(d))' \
+      NUEVO_ACTOR \
+  | gcloud secrets versions add $WALLET_SECRET --data-file=-
+```
+
+Revocación: igual, con `del d[sys.argv[1]]` en lugar de la asignación. No dejar el objeto vacío: el servidor no
+arrancaría (para apagar la API entera, `--remove-secrets=WALLET_TOKENS`).
+
+En ambos casos hay que desplegar una revisión con la versión nueva **y migrar el tráfico**, como en la sección 6
+(`--update-secrets=WALLET_TOKENS=$WALLET_SECRET:N` y `update-traffic --to-revisions`). Hasta entonces, el token
+revocado sigue siendo válido.
+
+## 8. Diagnóstico
 
 Peticiones recientes (no despierta la instancia):
 
