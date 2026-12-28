@@ -2,16 +2,38 @@
 
 ![ci](https://github.com/gitdeandres/gastos-mcp/actions/workflows/ci.yml/badge.svg)
 
-Servidor [MCP](https://modelcontextprotocol.io) en Python para registrar y consultar precios de supermercado en una
-hoja de Google Sheets. Se usa desde Claude como conector remoto: Claude lee la foto de un ticket, comprueba que no esté
-ya registrado y, con tu aprobación, escribe una fila por artículo. El objetivo es comparar el precio de cada artículo
-entre comercios, no llevar la contabilidad.
+Servicio en Python para llevar datos de gasto a una hoja de Google Sheets. Tiene dos puertas de entrada,
+independientes entre sí:
+
+- **[Servidor MCP](#servidor-mcp)** (`/mcp`): registra y consulta precios de supermercado desde Claude, como conector
+  remoto. Claude lee la foto de un ticket, comprueba que no esté ya registrado y, con tu aprobación, escribe una fila por
+  artículo. El objetivo es comparar el precio de cada artículo entre comercios.
+- **[API de Wallet](#api-de-wallet)** (`/api/v1/wallet`, opcional): registra cada pago hecho con el iPhone, enviado por
+  un atajo de iOS.
+
+```
+Claude      --POST /mcp + token MCP------------>  herramientas MCP  -->  pestaña "Gastos - Supermercado"
+Atajo iOS   --POST /api/v1/wallet + token------>  API de Wallet     -->  pestaña "Gastos - Wallet"
+```
+
+No es un programa de contabilidad: la referencia contable sigue siendo el extracto del banco.
 
 > **Proyecto personal.** Está publicado como referencia y como posible plantilla. No acepta contribuciones ni
-> incidencias. Para vulnerabilidades, consulta [SECURITY.md](SECURITY.md). Versión actual: 0.2.0, en producción en
+> incidencias. Para vulnerabilidades, consulta [SECURITY.md](SECURITY.md). Versión actual: 0.4.0, en producción en
 > Cloud Run para uso propio (la URL del servicio no se publica).
 
-## Herramientas
+## Qué necesitas para usarlo con tu propia hoja
+
+1. Una hoja de Google Sheets con las pestañas que vayas a usar, con sus nombres exactos: `Gastos - Supermercado` para el
+   MCP y, si quieres la API, `Gastos - Wallet`. Sus columnas se describen en [Servidor MCP](#servidor-mcp) y
+   [API de Wallet](#api-de-wallet).
+2. Un proyecto de Google Cloud con la API de Sheets habilitada y una cuenta de servicio con acceso de Editor a la hoja.
+   No se usan archivos de clave: en local, impersonación; en Cloud Run, la cuenta asociada al servicio.
+3. Python 3.13 y [uv](https://docs.astral.sh/uv/). Para desplegar, Docker y un proyecto de Cloud Run.
+
+## Servidor MCP
+
+### Herramientas
 
 | Herramienta | Qué hace | Escribe |
 |---|---|---|
@@ -22,7 +44,20 @@ entre comercios, no llevar la contabilidad.
 
 No hay herramientas para editar ni borrar filas.
 
-## API de pagos de Wallet (opcional)
+### Pestaña `Gastos - Supermercado`
+
+| A | B | C | D | E | F | G | H | I |
+|---|---|---|---|---|---|---|---|---|
+| No. de factura | Fecha | Comercio | Nombre del ítem (como en el ticket) | Clasificación | Pack | Descripción | Precio unitario | Precio total |
+
+El servidor solo valida que `A1` sea `No. de factura`. Escribe A a E, H e I; F y G se rellenan a mano.
+
+El precio total (I) se captura del ticket, no se calcula: es el importe de la línea con el descuento ya aplicado
+y es obligatorio en `append_receipt_items`. En productos al peso, el unitario es el precio por kg y el total lo
+cobrado; "2x 2.55" es una sola fila con unitario 2.55 y total 5.10. El servidor no comprueba que cuadren.
+Si tu hoja es distinta, ver "Si cambia la estructura de la hoja".
+
+## API de Wallet
 
 `POST /api/v1/wallet` registra un pago hecho con el teléfono, desde un atajo de iOS, en la pestaña
 `Gastos - Wallet` de la misma hoja. No es una herramienta MCP y solo existe si se define `WALLET_TOKENS`.
@@ -50,7 +85,9 @@ curl -X POST http://127.0.0.1:8000/api/v1/wallet \
 
 Salvo `401`, el cuerpo es `{"ok": ..., "status": ..., "message": ...}`.
 
-La pestaña necesita esta cabecera, con formato de fecha en A, de hora (`hh:mm:ss`) en B y de euro en E:
+### Pestaña `Gastos - Wallet`
+
+Necesita esta cabecera, con formato de fecha en A, de hora (`hh:mm:ss`) en B y de euro en E:
 
 | A | B | C | D | E | F | G | H | I |
 |---|---|---|---|---|---|---|---|---|
@@ -61,47 +98,36 @@ La pestaña necesita esta cabecera, con formato de fecha en A, de hora (`hh:mm:s
 - **Clasificación** se rellena con la última del mismo comercio (ignorando mayúsculas, acentos y espacios). Una
   sugerencia no sirve de antecedente hasta que se revisa la fila y se borra su aviso.
 
-## Qué necesitas para usarlo con tu propia hoja
+## Seguridad
 
-1. Una hoja de Google Sheets con una pestaña llamada exactamente `Gastos - Supermercado` y estas columnas:
+- Toda petición exige `authorization: Bearer <token>`. Sin un token válido para la ruta responde 401 vacío.
+- Hay dos tipos de token, y ninguno sirve para lo del otro:
 
-   | A | B | C | D | E | F | G | H | I |
-   |---|---|---|---|---|---|---|---|---|
-   | No. de factura | Fecha | Comercio | Nombre del ítem (como en el ticket) | Clasificación | Pack | Descripción | Precio unitario | Precio total |
+  | Variable | Contenido | Da acceso a |
+  |---|---|---|
+  | `MCP_AUTH_TOKEN` | Un token (obligatorio) | Todo menos la API de Wallet |
+  | `WALLET_TOKENS` | JSON `{"<actor>": "<token>"}`, un token por actor (opcional) | Solo `/api/v1/wallet` |
 
-   El servidor solo valida que `A1` sea `No. de factura`. Escribe A a E, H e I; F y G se rellenan a mano.
-
-   El precio total (I) se captura del ticket, no se calcula: es el importe de la línea con el descuento ya aplicado
-   y es obligatorio en `append_receipt_items`. En productos al peso, el unitario es el precio por kg y el total lo
-   cobrado; "2x 2.55" es una sola fila con unitario 2.55 y total 5.10. El servidor no comprueba que cuadren.
-   Si tu hoja es distinta, ver "Si cambia la estructura de la hoja".
-2. Un proyecto de Google Cloud con la API de Sheets habilitada y una cuenta de servicio con acceso de Editor a la hoja.
-   No se usan archivos de clave: en local, impersonación; en Cloud Run, la cuenta asociada al servicio.
-3. Python 3.13 y [uv](https://docs.astral.sh/uv/). Para desplegar, Docker y un proyecto de Cloud Run.
-
-## Seguridad del servidor
-
-- Toda petición exige `authorization: Bearer <token>`. El token es un secreto de 256 bits (`MCP_AUTH_TOKEN`; el
-  servidor no arranca si falta, es corto o tiene caracteres inválidos). Se compara en tiempo constante y nunca se registra.
-  Sin token responde 401 vacío en cualquier ruta.
-- La API de Wallet usa tokens aparte, uno por actor (`WALLET_TOKENS`, JSON `{"<actor>": "<token>"}`), con las mismas
-  exigencias. Un token de actor no da acceso al MCP, ni el del MCP a la API. El actor sale del token.
+- Los tokens son secretos de 256 bits: el servidor no arranca si alguno es corto, tiene caracteres inválidos o está
+  repetido. Se comparan en tiempo constante y nunca se registran. El actor de un pago sale de su token.
 - La escritura usa el modo `RAW` de la API de Sheets: nada se interpreta como fórmula ni como fecha según el idioma de la hoja.
-- Solo se añaden filas. La detección de duplicados y la escritura están serializadas con un candado.
-- Los permisos que importan se configuran en el cliente: las lecturas pueden ir sin aprobación; la escritura debe pedirla.
+- Solo se añaden filas. En cada pestaña, la detección de duplicados y la escritura están serializadas con un candado,
+  que solo vale con una instancia.
+- En el MCP, los permisos que importan se configuran en el cliente: las lecturas pueden ir sin aprobación; la escritura
+  debe pedirla.
 
 ## Estructura
 
 ```
 src/gastos_mcp/
   models.py      Modelos Pydantic: validan lo que envía el cliente y describen lo que se devuelve
-  repository.py  Acceso a Sheets (real y en memoria), esquema de columnas (`Column`) y conversión fila <-> modelo
+  repository.py  Acceso a Sheets (real y en memoria), esquemas de columnas (`Column`, `WalletColumn`) y conversión fila <-> modelo
   service.py     Reglas: duplicados, categorías, búsqueda, candado
   auth.py        Tokens por cabecera: carga y validación al arrancar, middleware ASGI que responde 401
   wallet.py      Reglas de los pagos de Wallet: importe, duplicados, clasificación sugerida
   api.py         `POST /api/v1/wallet`: límite de cuerpo, validación y códigos de respuesta
   server.py      Las 4 herramientas MCP, la app HTTP (`build_app`) y el arranque con uvicorn
-tests/           Servicio, repositorio, esquema, servidor (protocolo MCP), autenticación (HTTP) e integración
+tests/           Servicio, repositorio, esquema, servidor MCP, autenticación, API de Wallet e integración
 Dockerfile       Imagen para Cloud Run (dos etapas, usuario no root)
 docs/            Guía de despliegue en Cloud Run
 ```
@@ -110,7 +136,7 @@ docs/            Guía de despliegue en Cloud Run
 
 ```bash
 uv sync                      # instala dependencias y el comando gastos-mcp (Python 3.13, ver .python-version)
-cp .env.example .env         # rellena SPREADSHEET_ID (una COPIA de pruebas) y MCP_AUTH_TOKEN (uno local)
+cp .env.example .env         # rellena SPREADSHEET_ID (una COPIA de pruebas) y MCP_AUTH_TOKEN (uno local); WALLET_TOKENS es opcional
 ```
 
 `.env` está en `.gitignore` y en `.dockerignore`. En local usa siempre una copia de la hoja, nunca la de producción.
@@ -137,14 +163,19 @@ npx @modelcontextprotocol/inspector@latest --cli http://127.0.0.1:8000/mcp --tra
   --header "authorization: Bearer $MCP_AUTH_TOKEN" --method tools/list
 ```
 
+Con `WALLET_TOKENS` definida queda además `http://127.0.0.1:8000/api/v1/wallet` (ver el ejemplo de
+[API de Wallet](#api-de-wallet)); con `--fake`, los pagos se guardan solo en memoria.
+
 Sin `--header`, el inspector interpreta el 401 como petición de OAuth y falla con `auth_required`: es lo esperado.
 
 ## Si cambia la estructura de la hoja (insertar o mover una columna)
 
 1. Edita `Column` (o `WalletColumn`, para la pestaña de Wallet) en `repository.py` (valores 0, 1, 2... sin huecos): de ahí salen el número de columnas, el rango y las letras.
-2. Si la columna se lee o se escribe, añade su línea en `parse_sheet_values` y `row_to_cells`.
-3. Actualiza a mano los literales de `tests/test_repository.py` y `tests/test_schema.py` (nombre de la pestaña, rango, celdas
-   esperadas): son el contrato con la hoja real y no importan las constantes del código a propósito.
+2. Si la columna se lee o se escribe, añade su línea en `parse_sheet_values` y `row_to_cells` (Wallet: `parse_wallet_values` y
+   `wallet_row_to_cells`).
+3. Actualiza a mano los literales de `tests/test_repository.py` y `tests/test_schema.py` (Wallet:
+   `tests/test_wallet_repository.py`), que fijan el nombre de la pestaña, el rango y las celdas esperadas: son el
+   contrato con la hoja real y no importan las constantes del código a propósito.
 4. Ejecuta los tests unitarios y la prueba de integración contra la copia de pruebas.
 
 ## Imagen Docker y despliegue
