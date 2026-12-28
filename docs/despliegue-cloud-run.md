@@ -5,6 +5,11 @@ los procedimientos de despliegue de versiones nuevas, vuelta atrás, rotación d
 
 Todo lo de esta guía se ha ejecutado salvo lo marcado como **propuesta** o **supuesto**.
 
+## Estado actual (diciembre de 2026)
+
+- En producción está la versión `0.4.0` (imagen `sha-c22936c52983`, etiqueta git `v0.4.0`), con la API de Wallet activa
+  y el secreto `gastos-mcp-wallet-tokens`. El resto de la configuración es la del primer despliegue.
+
 ## Estado tras el primer despliegue (15/10/2026, a modo de ejemplo)
 
 - Servicio `gastos-mcp`, `us-central1`, revisión `gastos-mcp-00002-mig` al 100 %, fijada **por nombre** (no sigue a "la última").
@@ -271,7 +276,8 @@ gcloud run services describe $SERVICE --region=$REGION --format='yaml(status.tra
 
 ## 7. API de Wallet: secreto y actores
 
-**Propuesta**: esta sección todavía no se ha ejecutado.
+La creación del secreto y el despliegue se ejecutaron en diciembre de 2026 (v0.4.0). La copia del token y el alta o
+revocación de actores son una **propuesta**: no se han ejecutado.
 
 Antes de desplegar, la hoja necesita la pestaña `Gastos - Wallet` (ver el README). El código es nuevo, así que hay que
 construir una imagen (sección 2).
